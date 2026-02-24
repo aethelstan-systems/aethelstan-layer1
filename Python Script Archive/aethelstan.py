@@ -1,10 +1,20 @@
 import requests
 import json
+import sys
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse, urldefrag
 
-ENGINE_VERSION = "3.1-live"
-DOMAIN = "https://nealewelch.com"
+ENGINE_VERSION = "4.0"
+
+WEIGHTS = {
+    "ENTITY EXPLICITNESS": 0.25,
+    "IDENTIFIER STABILITY": 0.15,
+    "STRUCTURAL GRAPH INTEGRITY": 0.15,
+    "HIERARCHICAL CLARITY": 0.10,
+    "SURFACE COHERENCE": 0.10,
+    "ENTITY RESOLUTION INTENSITY": 0.25,
+}
+DOMAIN = sys.argv[1] if len(sys.argv) > 1 else "https://nealewelch.com"
 
 # ---------------------------------------
 # LIVE SITE LOADER
@@ -12,13 +22,14 @@ DOMAIN = "https://nealewelch.com"
 
 def load_live_site(max_pages=50):
     pages = {}
+    crawl_graph = {}
     visited = set()
-    to_visit = [DOMAIN]
+    to_visit = [(DOMAIN, 0)]
 
     domain_host = urlparse(DOMAIN).netloc.lower()
 
     while to_visit and len(visited) < max_pages:
-        url = to_visit.pop(0)
+        url, depth = to_visit.pop(0)
 
         if url in visited:
             continue
@@ -29,22 +40,32 @@ def load_live_site(max_pages=50):
         except:
             continue
 
-        visited.add(url)
-        pages[url] = {"html": r.text}
+        normalized_url = normalize_url(url)
+        visited.add(normalized_url)
+
+        pages[normalized_url] = {
+            "html": r.text,
+            "depth": depth
+        }
 
         soup = BeautifulSoup(r.text, "lxml")
+        internal_links = []
 
         for a in soup.find_all("a", href=True):
             full = urljoin(url, a["href"])
             full, _ = urldefrag(full)
-            parsed = urlparse(full)
 
+            parsed = urlparse(full)
             if parsed.netloc.lower() == domain_host:
                 normalized = normalize_url(full)
-                if normalized not in visited:
-                    to_visit.append(normalized)
+                internal_links.append(normalized)
 
-    return pages
+                if normalized not in visited:
+                    to_visit.append((normalized, depth + 1))
+
+        crawl_graph[normalized_url] = internal_links
+
+    return pages, crawl_graph
 
 
 # ---------------------------------------
@@ -222,48 +243,198 @@ def evaluate_surface_coherence(site_pages):
         "DUPLICATE_TITLES": duplicate_titles
     }
 
+# ---------------------------------------
+# DIMENSION 5 — STRUCTURAL GRAPH INTEGRITY
+# ---------------------------------------
+
+def evaluate_structural_graph(site_pages, crawl_graph):
+    orphan_pages = []
+    deep_pages = []
+    zero_outbound = []
+
+    # Build reverse link map
+    inbound_map = {url: 0 for url in site_pages.keys()}
+
+    for source, targets in crawl_graph.items():
+        for target in targets:
+            if target in inbound_map:
+                inbound_map[target] += 1
+
+    for url, data in site_pages.items():
+
+        # SG1 — Orphan detection (exclude homepage)
+        if url != normalize_url(DOMAIN) and inbound_map.get(url, 0) == 0:
+            orphan_pages.append(url)
+
+        # SG2 — Depth threshold
+        depth = data.get("depth", 0)
+        if depth > 3:
+            deep_pages.append((url, depth))
+
+        # SG3 — Zero outbound links
+        if len(crawl_graph.get(url, [])) == 0:
+            zero_outbound.append(url)
+
+    checks = {
+        "SG1_NO_ORPHAN_PAGES": len(orphan_pages) == 0,
+        "SG2_DEPTH_WITHIN_LIMIT": len(deep_pages) == 0,
+        "SG3_NO_ISOLATED_PAGES": len(zero_outbound) == 0
+    }
+
+    score = round(sum(checks.values()) / len(checks) * 100, 2)
+
+    issues = {
+        "ORPHAN_PAGES": orphan_pages,
+        "DEPTH_EXCEEDED": deep_pages,
+        "ZERO_OUTBOUND_LINKS": zero_outbound
+    }
+
+    return score, checks, issues
+
 
 # ---------------------------------------
 # RUNNER
 # ---------------------------------------
 
-def run():
-    print(f"\nSTRUCTURAL AMBIGUITY AUDIT v{ENGINE_VERSION}\n")
+# ---------------------------------------
+# STRUCTURAL CHECK — ORPHAN PAGES
+# ---------------------------------------
 
-    site_pages = load_live_site()
+def evaluate_orphan_pages(site_pages, crawl_graph):
+    inbound_map = {url: 0 for url in site_pages.keys()}
+
+    for source, targets in crawl_graph.items():
+        for target in targets:
+            if target in inbound_map:
+                inbound_map[target] += 1
+
+    orphan_pages = []
+
+    homepage = normalize_url(DOMAIN)
+
+    for url in site_pages.keys():
+        if url != homepage and inbound_map.get(url, 0) == 0:
+            orphan_pages.append(url)
+
+    check = {
+        "SG1_NO_ORPHAN_PAGES": len(orphan_pages) == 0
+    }
+
+    score = 100.0 if check["SG1_NO_ORPHAN_PAGES"] else 0.0
+
+    return score, check, orphan_pages
+
+def evaluate_resolution_intensity(site_pages):
+    entity_name = None
+    reinforcement_pages = []
+    weak_pages = []
+
+    # Detect primary entity name from JSON-LD
+    for url, data in site_pages.items():
+        soup = BeautifulSoup(data["html"], "lxml")
+        for block in extract_jsonld(soup):
+            for e in extract_entities(block):
+                if e.get("@type") in ["Person", "Organization"] and e.get("name"):
+                    entity_name = e["name"]
+                    break
+            if entity_name:
+                break
+        if entity_name:
+            break
+
+    if not entity_name:
+        return 0.0, {"RI1_ENTITY_DISCOVERED": False}, {}
+
+    for url, data in site_pages.items():
+        soup = BeautifulSoup(data["html"], "lxml")
+        text = soup.get_text(separator=" ").lower()
+        first_chunk = " ".join(text.split()[:250])
+
+        if entity_name.lower() in first_chunk:
+            reinforcement_pages.append(url)
+        else:
+            weak_pages.append(url)
+
+    coverage_ratio = len(reinforcement_pages) / len(site_pages)
+    coverage_ratio_percent = round(coverage_ratio * 100, 2)
+
+    # Continuous scoring
+    entity_score = 50.0  # entity discovered = 50%
+    reinforcement_score = coverage_ratio_percent * 0.5  # other 50% proportional
+
+    score = round(entity_score + reinforcement_score, 2)
+
+    checks = {
+    "RI1_ENTITY_DISCOVERED": True,
+    "RI2_REINFORCEMENT_COVERAGE_PERCENT": coverage_ratio_percent
+}
+
+    issues = {
+    "WEAK_ENTITY_REINFORCEMENT": weak_pages
+}
+
+    return score, checks, issues
+
+def run():
+    print(f"\nAETHELSTAN — STRUCTURAL RESOLUTION DIAGNOSTIC v{ENGINE_VERSION}\n")
+
+    site_pages, crawl_graph = load_live_site()
+
+    if len(site_pages) == 0:
+        print("Crawl blocked or insufficient access. Structural analysis incomplete.")
+        return
+
     print("Pages Loaded:", len(site_pages))
     print("")
+
+    results = {}
 
     for name, evaluator in [
         ("ENTITY EXPLICITNESS", evaluate_entity_explicitness),
         ("IDENTIFIER STABILITY", evaluate_identifier_stability),
         ("HIERARCHICAL CLARITY", evaluate_hierarchical_clarity),
-        ("SURFACE COHERENCE", evaluate_surface_coherence)
+        ("SURFACE COHERENCE", evaluate_surface_coherence),
+        ("STRUCTURAL GRAPH INTEGRITY", lambda pages: evaluate_structural_graph(pages, crawl_graph)),
+        ("ENTITY RESOLUTION INTENSITY", evaluate_resolution_intensity),
     ]:
-
         result = evaluator(site_pages)
-
         if len(result) == 2:
             score, checks = result
-            issues = {}
         else:
-            score, checks, issues = result
+            score, checks, _ = result
+        results[name] = score
 
-        print(f"{name}: {score}%")
-        for k, v in checks.items():
-            print(" -", k, ":", v)
+    composite = 0.0
+    for dimension, score in results.items():
+        weight = WEIGHTS[dimension]
+        composite += score * weight
 
-        if issues:
-            for issue_key, issue_list in issues.items():
-                if issue_list:
-                    print(f"\n  {issue_key}:")
-                    for item in issue_list:
-                        print("   ", item)
+    composite = round(composite, 1)
 
-        print("")
+    if composite >= 75:
+        band = "Strong"
+    elif composite >= 50:
+        band = "Moderate"
+    else:
+        band = "Weak"
 
+    print(f"\nSTRUCTURAL RESOLUTION SCORE: {composite}% — {band}\n")
+    print("Dimensional Breakdown:\n")
 
-    print("Audit Complete.\n")
+    for dimension in [
+        "ENTITY EXPLICITNESS",
+        "IDENTIFIER STABILITY",
+        "STRUCTURAL GRAPH INTEGRITY",
+        "HIERARCHICAL CLARITY",
+        "SURFACE COHERENCE",
+        "ENTITY RESOLUTION INTENSITY",
+    ]:
+        score = results[dimension]
+        weight = WEIGHTS[dimension]
+        contribution = round(score * weight, 1)
+        print(f"{dimension.title()}: {score}% (×{weight:.2f} → {contribution})")
+
+    print("\nAudit Complete.\n")
 
 
 if __name__ == "__main__":
